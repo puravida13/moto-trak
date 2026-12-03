@@ -62,6 +62,29 @@ as plain text, with a manual refresh button.
     font-size: 0.75rem;
     margin-top: 0.5rem;
   }
+  details {
+    background: #1a1a1a;
+    border: 1px solid #333;
+    border-radius: 4px;
+    padding: 0.5rem 1rem;
+    margin-bottom: 0.75rem;
+    font-size: 0.85rem;
+    line-height: 1.5;
+  }
+  summary {
+    cursor: pointer;
+    color: #fff;
+  }
+  details ol {
+    padding-left: 1.25rem;
+    margin: 0.5rem 0;
+  }
+  details li {
+    margin-bottom: 0.6rem;
+  }
+  .warn {
+    color: #e0a94e;
+  }
 </style>
 </head>
 <body>
@@ -69,6 +92,42 @@ as plain text, with a manual refresh button.
     <h1>MotoTrak Debug Log</h1>
     <button onclick="loadLog()">Refresh</button>
   </div>
+
+  <details open>
+    <summary>How the log buttons work</summary>
+    <ol>
+      <li>
+        <b>Pull Log</b> asks the tracker to send its saved log to Home Assistant.
+        It first empties the copy shown on this page, so this page will look
+        blank until the new log starts arriving. If the tracker is awake it
+        starts right away. If it is asleep (the usual case) it starts at its
+        next hourly check-in, which can take up to an hour. Sending a full log
+        takes up to about 9 minutes. Home Assistant shows a
+        &quot;MotoTrak debug log ready&quot; notification when it is finished.
+      </li>
+      <li>
+        <b>View Log</b> (this page) only shows the copy already saved on Home
+        Assistant. It does not contact the tracker and it does not update by
+        itself: press <b>Refresh</b> to load the latest. A blank or partial log
+        means the tracker has not started sending yet, or is still sending.
+        Pull Log first, wait for the notification, then Refresh.
+      </li>
+      <li>
+        <b>Clear Log</b> permanently erases the log stored on the tracker, and
+        then this page's copy. Only use it after you have pulled and saved what
+        you need. It does not change armed/disarmed state.
+      </li>
+    </ol>
+    <div>
+      The tracker keeps roughly its most recent 36 KB of log, and it survives
+      reboots, reflashing, and loss of power.
+    </div>
+    <div class="warn">
+      While it is sending the log, the tracker does not watch for motion, so
+      only pull the log when you are not relying on theft detection.
+    </div>
+  </details>
+
   <pre id="content">Loading...</pre>
   <div id="status"></div>
 
@@ -80,13 +139,20 @@ as plain text, with a manual refresh button.
       try {
         const res = await fetch('/local/motolog_assembled.txt', { cache: 'no-store' });
         if (!res.ok) {
-          contentEl.textContent = 'No log file yet (HTTP ' + res.status + ').';
+          contentEl.textContent = 'No log file yet (HTTP ' + res.status + '). Press Pull Log on the dashboard first.';
           statusEl.textContent = '';
           return;
         }
         const text = await res.text();
-        contentEl.textContent = text.length ? text : '(log file is empty)';
-        statusEl.textContent = 'Last loaded: ' + new Date().toLocaleString();
+        contentEl.textContent = text.length
+          ? text
+          : '(log is empty - either Pull Log has not been pressed, or the tracker has not started sending yet. See the instructions above.)';
+        let info = 'Last loaded: ' + new Date().toLocaleString();
+        const modified = res.headers.get('Last-Modified');
+        if (modified) {
+          info += ' | Log file last updated: ' + new Date(modified).toLocaleString();
+        }
+        statusEl.textContent = info;
       } catch (err) {
         contentEl.textContent = 'Error loading log: ' + err;
       }
