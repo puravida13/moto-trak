@@ -72,7 +72,15 @@ A CSV-formatted log (`millis,batteryV,freeHeap,TAG,message`) stored on a dedicat
 
 ### Home Assistant integration
 
-See [`home-assistant/`](home-assistant/) for ready-to-use config: MQTT entities (sensors, device tracker, native alarm panel, switch, buttons), automations (theft/low-battery/geofence alerts, debug-log dump plumbing), a toggle script, and a dashboard card. That folder's README-style comments explain what needs to be customized (your Adafruit IO username, notification service, etc.) - it's written to be dropped into someone else's HA instance, not just mine.
+The tracker talks to Adafruit IO directly. Home Assistant does not: it connects to its own local Mosquitto add-on broker, and a **Mosquitto bridge** mirrors the tracker's feeds between Adafruit IO and that local broker in both directions:
+
+```
+tracker  <->  Adafruit IO  <->  Mosquitto bridge  <->  local Mosquitto  <->  Home Assistant
+```
+
+See [`home-assistant/`](home-assistant/) for ready-to-use config: the bridge itself (`mosquitto-bridge.conf`), MQTT entities (sensors, device tracker, native alarm panel, switch, buttons), automations (theft/low-battery/geofence alerts, debug-log dump plumbing), a toggle script, and a dashboard card. That folder's README-style comments explain what needs to be customized (your Adafruit IO username, notification service, etc.) - it's written to be dropped into someone else's HA instance, not just mine.
+
+> **Key rotation:** the tracker and the bridge each hold their own copy of your Adafruit IO key (`SECRET_MQTT_PASS` in `secrets.h`, and `remote_password` in the bridge file). If you regenerate the key, update both - whichever one still has the old key silently stops working, and Home Assistant just shows `unknown`.
 
 ## Getting Started
 
@@ -88,7 +96,8 @@ See [`home-assistant/`](home-assistant/) for ready-to-use config: MQTT entities 
 
 ### Home Assistant
 
-See [`home-assistant/`](home-assistant/) for the config files and setup notes.
+1. Set up the Mosquitto bridge to Adafruit IO using [`home-assistant/mosquitto-bridge.conf`](home-assistant/mosquitto-bridge.conf) (setup steps are in the file's header comments).
+2. Merge the MQTT entities, automations, script, and dashboard card from [`home-assistant/`](home-assistant/) into your configuration, replacing the `YOUR_...` placeholders.
 
 ## Repo Structure
 

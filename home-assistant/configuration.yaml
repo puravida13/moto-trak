@@ -8,9 +8,10 @@
 # you set as SECRET_MQTT_USER in the firmware's secrets.h - the topic
 # prefix must match exactly or nothing will connect.
 #
-# Requires the official MQTT integration already configured and pointed
-# at io.adafruit.com:1883 with your Adafruit IO username/key as the MQTT
-# username/password.
+# Requires the official MQTT integration, connected to your LOCAL Mosquitto
+# add-on broker (not to Adafruit IO directly). A Mosquitto bridge mirrors the
+# tracker's Adafruit IO feeds into that local broker - see
+# mosquitto-bridge.conf in this folder for the config and setup steps.
 # =========================================================================
 
 mqtt:
