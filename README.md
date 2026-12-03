@@ -93,7 +93,7 @@ See [`home-assistant/`](home-assistant/) for the config files and setup notes.
 ## Repo Structure
 
 ```
-moto_trak_gemini_v7_61.ino    Firmware
+moto_trak_gemini_v7_63.ino    Firmware
 partitions.csv                 Custom 16MB partition table (3MB app / 9MB LittleFS)
 secrets.example.h              Credential template - copy to secrets.h
 home-assistant/                HA integration: MQTT entities, automations, script, dashboard, log viewer

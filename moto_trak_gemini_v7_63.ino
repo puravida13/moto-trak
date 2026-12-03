@@ -1,14 +1,24 @@
 // =========================================================================
-//  MOTO TRACKER V7.61 - LOG STATUS STRING FIX
+//  MOTO TRACKER V7.63 - ADC CAL FIX + HARD RESET DETECTION
 // =========================================================================
 // HARDWARE: LilyGo T-SIM7000G (ESP32)
 // CARRIER: Google Fi (APN: h2g2)
 //
-// CHANGES FROM V7.60:
-//   - CLEARLOG now publishes "LOG_WIPED" instead of "LOG_CLEARED" on motostatus.
-//     "LOG_CLEARED" contained the substring "CLEARED", which HA's
-//     alarm_control_panel/switch value_templates match to mean "disarmed" -
-//     so clearing the debug log was silently flipping the armed state in HA.
+// CHANGES FROM V7.61:
+//   - (V7.62 fix) Dummy analogRead + 50ms settle after setting attenuation,
+//     before the first real battery read. Attenuation alone doesn't apply the
+//     eFuse calibration - the first conversion does. This kills the spurious
+//     0.28V reading on the very first BOOT log line.
+//   - NEW EVENT: HARD_RESET_AFTER_WAKE. On boot, the last line of motolog.txt
+//     is read back. If this boot's reset reason is POWERON/BROWNOUT/EXT and
+//     the previous log line was a WAKE event, the board lost power mid-wake
+//     (rail sag / brownout during radio bring-up) instead of completing its
+//     wake routine. Logged with the prior wake's details so it's greppable
+//     instead of having to be inferred from a millis() rollover.
+//
+// CHANGES FROM V7.60 (carried from V7.61):
+//   - CLEARLOG publishes "LOG_WIPED" instead of "LOG_CLEARED" ("CLEARED"
+//     contained a substring HA's value_templates matched as "disarmed").
 //
 // CARRIED OVER FROM V7.60:
 //   - LittleFS debug logger (motolog.txt): BOOT, SLEEP_ENTER, WAKE, MQTT_FAIL,
@@ -258,6 +268,35 @@ void logInit() {
     }
 }
 
+// Reads back the last non-empty line of the current log file. Used at boot to
+// detect a hard power loss: RTC memory doesn't survive a true POWERON reset,
+// so the log file itself is the only record of what the board was doing when
+// it died. Reads only the final ~300 bytes rather than scanning the file.
+String readLastLogLine() {
+    if (!logFsReady) return "";
+    File f = LittleFS.open(LOG_FILE, FILE_READ);
+    if (!f) return "";
+
+    size_t sz = f.size();
+    if (sz == 0) { f.close(); return ""; }
+
+    const size_t TAIL = 300;
+    size_t start = (sz > TAIL) ? (sz - TAIL) : 0;
+    f.seek(start);
+
+    String tail = "";
+    while (f.available()) tail += (char)f.read();
+    f.close();
+
+    // Walk backwards past trailing newlines, then grab the final line.
+    int end = tail.length() - 1;
+    while (end >= 0 && (tail[end] == '\n' || tail[end] == '\r')) end--;
+    if (end < 0) return "";
+    int begin = end;
+    while (begin > 0 && tail[begin - 1] != '\n') begin--;
+    return tail.substring(begin, end + 1);
+}
+
 String resetReasonToStr(esp_reset_reason_t r) {
     switch (r) {
         case ESP_RST_POWERON:   return "POWERON";
@@ -392,7 +431,7 @@ void connectMQTT() {
     mqttConnected = false;
     Serial.println("DISCONNECTED. Attempting to connect...");
 
-    String clientId = "MotoTrak_V7_61";
+    String clientId = "MotoTrak_V7_63";
 
     if (mqtt.connect(clientId.c_str(), mqtt_user, mqtt_pass)) {
         Serial.println("[MQTT] Connected Success!");
@@ -826,18 +865,43 @@ void setup() {
     Serial.begin(115200);
     delay(1000);
     Serial.println("\n\n====================================");
-    Serial.println("   MOTO TRACKER V7.61 - LOG FIX   ");
+    Serial.println("   MOTO TRACKER V7.63 - RST DETECT   ");
     Serial.println("====================================");
 
     // GPIO35 battery ADC: pin sees ~0-2.1V through the 2:1 divider at 4.2V cell.
     // Configured before logInit()/the first logEvent() so even the boot-time
-    // battery reading (embedded in the BOOT log line) uses a calibrated channel
-    // instead of whatever the ADC defaults to pre-configuration.
+    // battery reading (embedded in the BOOT log line) uses a calibrated channel.
+    // The dummy read matters: setting attenuation alone does NOT apply the
+    // eFuse factory calibration - the first actual conversion does. Without it,
+    // the first real read comes back ~0.28V (seen on every V7.61 BOOT line).
     analogReadResolution(12);
     analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
+    analogRead(BAT_ADC_PIN);   // dummy read - forces calibration to apply
+    delay(50);                 // let the reference settle before the real read
 
     logInit();
-    logEvent("BOOT", resetReasonToStr(esp_reset_reason()));
+
+    // --- HARD RESET DETECTION ---
+    // This firmware uses light sleep, so millis() never resets and a normal
+    // power path never re-enters setup(). If we're booting from POWERON/
+    // BROWNOUT/EXT and the last thing in the log is a WAKE event, the board
+    // lost power mid-wake (rail sag during radio bring-up) rather than
+    // completing its wake routine. Flag it explicitly.
+    esp_reset_reason_t rstReason = esp_reset_reason();
+    String lastLine = readLastLogLine();
+    bool suspectReset = (rstReason == ESP_RST_POWERON ||
+                         rstReason == ESP_RST_BROWNOUT ||
+                         rstReason == ESP_RST_EXT);
+    if (suspectReset && lastLine.indexOf(",WAKE,") >= 0) {
+        // Carry the prior wake's details (cause/stolen/armed) into the event
+        // so the whole story lives on one greppable line.
+        int tagPos = lastLine.indexOf(",WAKE,");
+        String priorWake = lastLine.substring(tagPos + 6);
+        logEvent("HARD_RESET_AFTER_WAKE",
+                 resetReasonToStr(rstReason) + " prior_wake=" + priorWake);
+    }
+
+    logEvent("BOOT", resetReasonToStr(rstReason));
 
     pinMode(LED_PIN, OUTPUT);
     flashWakeSequence();
