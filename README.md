@@ -96,6 +96,8 @@ Up to V7.63, local arm/disarm used a PN532 NFC reader whose IRQ line woke the ES
 
 A reed switch has neither problem: it draws nothing at rest and wakes the ESP32 directly on GPIO33 (the old NFC IRQ pin), so standby drain is back to bench levels. The PN532 code is still in the sketch, compiled out with `#define USE_NFC 0`.
 
+Printable parts for the switch housing and a magnet key fob are in [`hardware/`](hardware/).
+
 **Reed switch wiring:** one lead to GPIO33, the other to GND. The firmware uses the internal pull-up (and re-asserts it before every sleep), so the pin reads LOW only while the magnet is present. Use a switch that is *open* with no magnet and *closes* with the magnet near (alarm-contact listings often label this "NC", meaning closed while the door's magnet is present) - check it with a multimeter before mounting.
 
 ## Getting Started
@@ -122,4 +124,5 @@ moto_trak_gemini_v7_67.ino    Firmware
 partitions.csv                 Custom 16MB partition table (3MB app / 9MB LittleFS)
 secrets.example.h              Credential template - copy to secrets.h
 home-assistant/                HA integration: MQTT entities, automations, script, dashboard, log viewer
+hardware/                      3D-printable magnet key fob and reed switch housing (OpenSCAD + STL)
 ```
