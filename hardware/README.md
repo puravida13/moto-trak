@@ -11,18 +11,26 @@ magnet as a pair). Printed in **ASA**.
 | `rc33_reed_housing_body.stl` | Housing body |
 | `rc33_reed_housing_lid.stl` | Housing lid |
 
-The `.stl` files are at the published RC-33 nominal sizes (magnet ~10 x 14 mm,
-switch ~10 x 18 mm). **Measure your parts with calipers** and set the dimensions at
+The `.stl` files are sized for an RC-33 pair with both halves about 10 x 18 mm
+(the magnet pocket is 19 mm deep). Note: some listings give the magnet as 14 mm
+long - on the parts actually used here it was ~18-19 mm, and a 14 mm pocket left
+it sticking out ~5 mm. **Measure your parts with calipers** and set the dimensions at
 the top of the `.scad` files before printing if yours differ, then export new STLs
 from OpenSCAD (F6, then Export as STL).
 
 ## Magnet key fob
 
-- Round capsule, 16 mm dia x 30 mm, with a 5 mm key ring hole through the rounded top.
+- Round capsule, 16 mm dia x 35 mm, with a 5 mm key ring hole through the rounded top.
 - The magnet press-fits into a pocket in the bottom face and sits **flush** with it,
   so the exposed magnet face is the end you hold against the switch housing.
 - Pocket is magnet diameter + 0.25 mm (`fit_clear`) for a press fit plus glue
-  (CA or epoxy). `flange_d` / `flange_h` add a counterbore if your magnet has a lip.
+  (CA or epoxy), 19 mm deep so an 18 mm magnet presses in flush - put the glue in
+  first, then press the magnet until its face is level with the bottom.
+  `flange_d` / `flange_h` add a counterbore if your magnet has a lip.
+- **UV-curing glue** only cures where light reaches it: glue deep in the pocket
+  behind the magnet stays liquid. Either use CA/epoxy in the pocket, or (as on the
+  original) shorten the pocket (`magnet_len`) so the magnet stands a few mm proud
+  and run UV glue around the exposed seam.
 - Print upright, magnet face on the bed, no supports.
 
 ## Reed switch housing

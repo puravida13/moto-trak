@@ -7,25 +7,26 @@
 //  magnet face is the face you hold against the hidden reed switch.
 //
 //  MEASURE YOUR MAGNET and set magnet_d / magnet_len below. The defaults are
-//  the published RC-33 magnet size (~10 mm dia x 14 mm long).
+//  RC-33 magnet size (~10 mm dia x 18-19 mm long; the published 14 mm was
+//  too short - the magnet stuck out ~5 mm).
 // =========================================================================
 
 /* [Magnet - measure with calipers] */
 magnet_d     = 10.0;  // magnet body diameter
-magnet_len   = 14.0;  // magnet body length
+magnet_len   = 19.0;  // magnet body length (RC-33 magnet measured ~18-19 mm; 19 lets an 18 mm magnet sit flush)
 flange_d     = 0;     // lip/flange diameter at one end (0 = no flange)
 flange_h     = 0;     // lip/flange thickness (0 = no flange)
 fit_clear    = 0.25;  // added to diameter: press fit + glue (0.15 tighter, 0.35 looser)
 
 /* [Capsule] */
 body_d       = 16.0;  // outer diameter
-body_h       = 22.0;  // height of the straight section (dome sits on top)
+body_h       = 27.0;  // height of the straight section (dome sits on top)
 base_chamfer = 0.6;   // chamfer on the bottom outer edge (helps elephant's foot)
 entry_chamfer= 0.5;   // lead-in chamfer at the pocket mouth
 
 /* [Key ring hole] */
 ring_d       = 5.0;   // ring hole diameter
-ring_z       = 24.0;  // height of ring hole centre above the bottom face
+ring_z       = 29.0;  // height of ring hole centre above the bottom face
 
 /* [Face dot - off by default; the exposed magnet face already shows the side] */
 dot_d        = 1.6;
