@@ -1,8 +1,66 @@
 // =========================================================================
-//  MOTO TRACKER V7.63 - ADC CAL FIX + HARD RESET DETECTION
+//  MOTO TRACKER V7.67 - MAGNET LED CONFIRMATION
 // =========================================================================
 // HARDWARE: LilyGo T-SIM7000G (ESP32)
 // CARRIER: Google Fi (APN: h2g2)
+//
+// CHANGES FROM V7.66:
+//   - Simpler LED feedback for every magnet (reed) toggle, asleep or awake:
+//       holding the fob ........ LED solid on
+//       ARMED .................. 3 s fast flash  (REED_CONFIRM_ARM_MS)
+//       DISARMED / alarm cleared 8 s fast flash  (REED_CONFIRM_DISARM_MS)
+//   - A magnet wake skips the 4-blink wake pattern so the confirmation can't
+//     be confused with it (motion and heartbeat wakes still show it).
+//   - While awake, the confirmation flashes BEFORE the status is published,
+//     so local confirmation is immediate; HA gets the update right after.
+//   - MQTT ARM/DISARM from Home Assistant keep the old short blinks.
+//
+// CHANGES FROM V7.65:
+//   - Reed switch is read the instant the board wakes, and the 2 s hold is
+//     counted from first contact. V7.65 only started counting after the
+//     wake LED show / log write / MPU clear (~0.8 s), so a hold from sleep
+//     really needed ~3 s.
+//   - Disarmed + asleep: a short tap (no 2 s hold) goes straight back to
+//     sleep - no LTE bring-up, no SYSTEM_AWAKE, no 5-minute awake window.
+//     The hourly heartbeat keeps its original schedule across these quick
+//     re-sleeps (the timer is re-armed with the time remaining).
+//   - A magnet toggle while awake restarts the 6-minute absolute awake
+//     limit (absoluteWakeTime), so it still sleeps on its own afterwards.
+//   - LED stays solid while the magnet is held during a wake check.
+//
+// CHANGES FROM V7.64:
+//   - Local arm/disarm moves from the PN532 NFC reader to a magnetic reed
+//     switch on GPIO33 (the old NFC IRQ line). Switch wired GPIO33 -> GND;
+//     closes (pin LOW) while the magnet fob is held against it.
+//   - Hold the magnet ~2 s (REED_HOLD_MS) to toggle armed/disarmed, or to
+//     clear an active alarm. Shorter contact does nothing.
+//   - Armed wake (motion or magnet): 10 s grace window, same as the old NFC
+//     grace period - complete a 2 s hold in that window to disarm, otherwise
+//     it's treated as theft (unchanged behaviour).
+//   - Disarmed + asleep: the reed line stays a wake source, so a 2 s hold
+//     arms the tracker from sleep.
+//   - Reed wake is only enabled for a sleep if the switch is open at that
+//     moment (a magnet left on the switch can't cause a wake loop); GPIO33
+//     pull-up is re-asserted before every sleep so the line can't float.
+//   - PN532 code is kept but compiled out: set USE_NFC to 1 to restore it.
+//     (With USE_NFC 0 the PN532 library isn't needed to compile.)
+//   - Status messages unchanged: ARMED_LOCAL / DISARMED_LOCAL / ALARM_CLEARED
+//     while awake, WAKE_ARMED / WAKE_DISARMED / WAKE_ALARM_CLEARED from sleep.
+//   - New log events: REED_TOGGLE, REED_WAKE_SHORT.
+//
+// CHANGES FROM V7.63:
+//   - GPS/LOCATE no longer gives up after one read. The GPS is powered off
+//     during sleep and only re-enabled during the LTE bring-up, so a command
+//     picked up on a heartbeat almost never had a fix on the first try
+//     (GPS_QUERY -> GPS_FAIL one second apart).
+//   - The MQTT callback now only flags the request (gpsQueryPending). loop()
+//     runs runGpsQuery(): one immediate read; if no fix, publishes
+//     GPS_SEARCHING_ARMED/DISARMED and keeps retrying every 2s for up to
+//     GPS_QUERY_TIMEOUT_MS (90s), pumping MQTT the whole time. Then
+//     GPS_SENT_* (with coordinates) or GPS_FAIL_*.
+//   - New log event GPS_QUERY (ok/fail + seconds taken).
+//   - Runs before the sleep logic, so heartbeat wakes finish the search
+//     before going back to sleep.
 //
 // CHANGES FROM V7.61:
 //   - (V7.62 fix) Dummy analogRead + 50ms settle after setting attenuation,
@@ -42,8 +100,14 @@
 #define TINY_GSM_RX_BUFFER 4096
 #define MQTT_MAX_PACKET_SIZE 4096
 
+// --- LOCAL ARM/DISARM INPUT ---
+// 0 = magnetic reed switch on GPIO33 (V7.65+). 1 = original PN532 NFC reader.
+#define USE_NFC 0
+
 #include <Wire.h>
+#if USE_NFC
 #include <Adafruit_PN532.h>
+#endif
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
 #include <PubSubClient.h>
@@ -63,6 +127,7 @@
 #define MPU_INT_PIN 32
 #define NFC_IRQ_PIN 33
 #define NFC_RST_PIN 19
+#define REED_PIN    33   // reed switch to GND (same pin the NFC IRQ used)
 
 // --- OBJECTS ---
 HardwareSerial SerialAT(1);
@@ -70,7 +135,9 @@ TinyGsm modem(SerialAT);
 TinyGsmClient gsmClient(modem);
 PubSubClient mqtt(gsmClient);
 Adafruit_MPU6050 mpu;
+#if USE_NFC
 Adafruit_PN532 nfc(NFC_IRQ_PIN, NFC_RST_PIN);
+#endif
 
 // --- USER SETTINGS (credentials live in secrets.h - see secrets.example.h) ---
 const char* mqtt_user = SECRET_MQTT_USER;
@@ -119,8 +186,25 @@ RTC_DATA_ATTR bool theftActive = false;
 RTC_DATA_ATTR bool isStolen = false; // RECOVERY MODE FLAG
 
 bool nfcPresent = false;        // set true only if PN532 responds at boot
+
+// --- REED SWITCH (V7.65) ---
+const unsigned long REED_HOLD_MS      = 2000;   // continuous hold needed to toggle
+const unsigned long REED_GRACE_MS     = 10000;  // armed-wake window to complete the hold
+const unsigned long REED_DISARMED_WIN = 4000;   // disarmed-wake window to complete the hold
+unsigned long reedLowSince = 0;     // loop(): when the current contact started (0 = open)
+bool reedActed = false;             // loop(): already toggled on this contact; wait for release
+unsigned long reedHighSince = 0;    // loop(): when the switch last opened (0 = closed)
+const unsigned long REED_RELEASE_MS = 150;  // open this long = a real release
+const unsigned long REED_CONFIRM_ARM_MS    = 3000;  // V7.67: armed confirmation flash
+const unsigned long REED_CONFIRM_DISARM_MS = 8000;  // V7.67: disarmed confirmation flash
+const unsigned long REED_FLASH_HALF_MS     = 100;   // fast flash: 100 ms on / 100 ms off
 bool batteryCritical = false;   // set by health check, handled in loop()
 bool immediateResleep = false;  // set after a heartbeat wake to skip the 5-min idle window
+
+// --- GPS LOCATE (V7.64) ---
+bool gpsQueryPending = false;                       // set by GPS/LOCATE command, handled in loop()
+const unsigned long GPS_QUERY_TIMEOUT_MS = 90000;   // how long to keep trying for a fix
+const unsigned long GPS_QUERY_RETRY_MS   = 2000;    // time between fix attempts
 
 unsigned long lastGpsSent = 0;
 bool mqttConnected = false;
@@ -155,6 +239,10 @@ void connectMQTT();
 void enterSleep();
 float readBatteryV();
 void logEvent(const String& tag, const String& msg);
+void runGpsQuery();
+bool reedClosed();
+bool waitReedHold(unsigned long windowMs, bool flashLed, unsigned long contactStart = 0);
+void reedConfirm(bool nowArmed, bool pumpMqtt);
 
 // -------------------------------------------------------------------------
 // HELPERS
@@ -431,7 +519,7 @@ void connectMQTT() {
     mqttConnected = false;
     Serial.println("DISCONNECTED. Attempting to connect...");
 
-    String clientId = "MotoTrak_V7_63";
+    String clientId = "MotoTrak_V7_67";
 
     if (mqtt.connect(clientId.c_str(), mqtt_user, mqtt_pass)) {
         Serial.println("[MQTT] Connected Success!");
@@ -641,6 +729,17 @@ void enterSleep() {
     }
     delay(2000);
 
+    // V7.66: the sleep below runs in a loop. A short reed tap while disarmed
+    // goes straight back to sleep from inside the loop (modem stays off),
+    // and the heartbeat timer is re-armed with the time remaining.
+    unsigned long sleepCycleStart = millis();
+    const uint64_t heartbeatUs = isStolen ? 1800000000ULL : 3600000000ULL;
+    esp_sleep_wakeup_cause_t wakeup_reason;
+    unsigned long reedContactStart = 0;   // millis() of magnet contact at wake (0 = none)
+    bool reedHeldAtWake = false;          // disarmed wake: 2 s hold already completed
+
+    while (true) {
+
     Serial.println("[SLEEP] Turning LED OFF...");
     digitalWrite(LED_PIN, LOW);
     gpio_hold_en((gpio_num_t)LED_PIN);
@@ -651,20 +750,38 @@ void enterSleep() {
     } else {
         gpio_wakeup_disable((gpio_num_t)MPU_INT_PIN);
     }
+#if USE_NFC
     // Only arm the NFC wake line if the reader is actually present.
     if (nfcPresent) {
         gpio_wakeup_enable((gpio_num_t)NFC_IRQ_PIN, GPIO_INTR_LOW_LEVEL);
     } else {
         gpio_wakeup_disable((gpio_num_t)NFC_IRQ_PIN);
     }
+#else
+    // Reed switch wake: keep the pull-up on through sleep so the line can't
+    // float, and only enable the wake if the switch is open right now - a
+    // magnet left on the switch would otherwise wake us immediately, forever.
+    gpio_pullup_en((gpio_num_t)REED_PIN);
+    gpio_pulldown_dis((gpio_num_t)REED_PIN);
+    if (!reedClosed()) {
+        gpio_wakeup_enable((gpio_num_t)REED_PIN, GPIO_INTR_LOW_LEVEL);
+    } else {
+        Serial.println("[SLEEP] Reed switch closed (magnet present?) - reed wake skipped this cycle.");
+        gpio_wakeup_disable((gpio_num_t)REED_PIN);
+    }
+#endif
     esp_sleep_enable_gpio_wakeup();
 
     // --- DYNAMIC RECOVERY TIMER ---
-    if (isStolen) {
-        Serial.println("[SLEEP] Recovery Mode Active - Setting 30-Minute Wakeup.");
-        esp_sleep_enable_timer_wakeup(1800000000ULL);
-    } else {
-        esp_sleep_enable_timer_wakeup(3600000000ULL);
+    // V7.66: arm with the time REMAINING in this sleep cycle, so quick
+    // re-sleeps after a short reed tap don't push the heartbeat back.
+    {
+        uint64_t elapsedUs = (uint64_t)(millis() - sleepCycleStart) * 1000ULL;
+        uint64_t timerUs = (elapsedUs + 5000000ULL < heartbeatUs) ? (heartbeatUs - elapsedUs) : 5000000ULL;
+        if (isStolen) {
+            Serial.println("[SLEEP] Recovery Mode Active - Setting 30-Minute Wakeup.");
+        }
+        esp_sleep_enable_timer_wakeup(timerUs);
     }
 
     for(int i = 0; i < 3; i++) {
@@ -680,13 +797,45 @@ void enterSleep() {
     // --- WAKE UP HAPPENS HERE ---
     // =========================================================================
 
+    // V7.66: read the cause and the reed switch FIRST, before anything slow.
+    wakeup_reason = esp_sleep_get_wakeup_cause();
+    reedContactStart = 0;
+    reedHeldAtWake = false;
+#if !USE_NFC
+    if (reedClosed()) reedContactStart = millis();
+#endif
     gpio_hold_dis((gpio_num_t)LED_PIN);
-    digitalWrite(LED_PIN, HIGH);
+
+#if !USE_NFC
+    // Disarmed + woken by the reed line: decide here, before LTE. A 2 s hold
+    // (counted from first contact) arms; anything shorter goes back to sleep.
+    if (wakeup_reason == ESP_SLEEP_WAKEUP_GPIO && !isArmed && !isStolen && !theftActive) {
+        if (reedContactStart != 0) {
+            reedHeldAtWake = waitReedHold(REED_DISARMED_WIN, false, reedContactStart);
+        }
+        if (!reedHeldAtWake) {
+            Serial.println("\n[WAKE] Short reed tap while disarmed - back to sleep (no LTE).");
+            logEvent("REED_WAKE_SHORT", "disarmed_resleep");
+            digitalWrite(LED_PIN, LOW);
+            // let the switch open again before re-enabling the reed wake (max 3 s)
+            unsigned long relStart = millis();
+            while (reedClosed() && millis() - relStart < 3000) delay(10);
+            continue;
+        }
+    }
+#endif
+    break;
+    }   // end of V7.66 sleep loop
 
     Serial.println("\n[WAKE] >>> I AM AWAKE <<<");
-    flashWakeSequence();
-
-    esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
+    if (reedContactStart == 0) {
+        // motion / heartbeat wake: usual 4-blink wake pattern
+        digitalWrite(LED_PIN, HIGH);
+        flashWakeSequence();
+    } else {
+        // V7.67: magnet wake - keep it simple, LED solid until the confirmation
+        digitalWrite(LED_PIN, HIGH);
+    }
 
     logEvent("WAKE", "cause=" + String((int)wakeup_reason) +
                       " stolen=" + String(isStolen) +
@@ -735,6 +884,11 @@ void enterSleep() {
         bool validTagFound = false;
 
         if (isArmed) {
+#if !USE_NFC
+            // V7.65: 10 s grace window to complete a 2 s magnet hold.
+            Serial.println("[WAKE] ARMED WAKE: 10-second grace - hold the magnet 2 s to disarm...");
+            validTagFound = waitReedHold(REED_GRACE_MS, true, reedContactStart);
+#else
             if (nfcPresent) {
                 Serial.println("[WAKE] ARMED WAKE: Starting 10-second NFC Grace Period...");
                 unsigned long graceStart = millis();
@@ -758,7 +912,23 @@ void enterSleep() {
             } else {
                 Serial.println("[WAKE] ARMED WAKE: No NFC reader - disarm via MQTT only.");
             }
+#endif
         } else {
+#if !USE_NFC
+            // V7.65: disarmed wakes only come from the reed line (motion wake
+            // is off while disarmed). Hold 2 s to arm; a brush does nothing.
+            if (reedHeldAtWake) {
+                Serial.println("[WAKE] DISARMED WAKE: 2 s magnet hold completed - arming.");
+                validTagFound = true;
+            } else if (reedClosed()) {
+                Serial.println("[WAKE] DISARMED WAKE: reed contact - hold 2 s to arm...");
+                validTagFound = waitReedHold(REED_DISARMED_WIN, false);
+                if (!validTagFound) logEvent("REED_WAKE_SHORT", "disarmed");
+            } else {
+                Serial.println("[WAKE] DISARMED WAKE: reed already released.");
+                logEvent("REED_WAKE_SHORT", "disarmed");
+            }
+#else
             if (nfcPresent) {
                 Serial.println("[WAKE] DISARMED WAKE: Quick NFC check...");
                 uint8_t uid[10] = {0};
@@ -769,6 +939,7 @@ void enterSleep() {
             } else {
                 Serial.println("[WAKE] DISARMED WAKE: No NFC reader.");
             }
+#endif
         }
 
         digitalWrite(LED_PIN, LOW);
@@ -783,7 +954,14 @@ void enterSleep() {
                 isArmed = !isArmed;
                 pendingStatusMsg = isArmed ? "WAKE_ARMED" : "WAKE_DISARMED";
             }
+#if USE_NFC
             commandFeedback(isArmed);
+#else
+            reedConfirm(isArmed, false);   // V7.67: 3 s armed / 8 s disarmed
+#endif
+            if (isArmed) armTime = millis();
+            reedActed = true;   // loop() waits for the magnet to be released
+            logEvent("REED_TOGGLE", String("wake ") + pendingStatusMsg);
 
         } else {
             if (isArmed) {
@@ -865,7 +1043,7 @@ void setup() {
     Serial.begin(115200);
     delay(1000);
     Serial.println("\n\n====================================");
-    Serial.println("   MOTO TRACKER V7.63 - RST DETECT   ");
+    Serial.println("   MOTO TRACKER V7.67 - REED LED     ");
     Serial.println("====================================");
 
     // GPIO35 battery ADC: pin sees ~0-2.1V through the 2:1 divider at 4.2V cell.
@@ -923,6 +1101,7 @@ void setup() {
     Wire.begin(21, 22);
     bool hardwareError = false;
 
+#if USE_NFC
     Serial.print("[SETUP] Initializing NFC...");
     if (nfc.begin()) {
         nfc.SAMConfig();
@@ -932,6 +1111,14 @@ void setup() {
         nfcPresent = false;
         Serial.println(" NOT FOUND - running without NFC (use MQTT ARM/DISARM)");
     }
+#else
+    nfcPresent = false;
+    pinMode(REED_PIN, INPUT_PULLUP);
+    Serial.print("[SETUP] Reed switch on GPIO33 - currently ");
+    Serial.println(reedClosed() ? "CLOSED (magnet present)" : "open");
+    // If the magnet is on the switch at boot, don't treat it as a hold.
+    reedActed = reedClosed();
+#endif
     if (mqtt.connected()) mqtt.loop();   // keep keepalive current after blocking init
 
     Serial.print("[SETUP] Initializing MPU6050...");
@@ -985,6 +1172,11 @@ void loop() {
         batteryCritical = false;   // re-evaluated on next telemetry read
     }
 
+    // --- GPS LOCATE REQUEST (V7.64) ---
+    // Runs before the sleep logic so a heartbeat wake finishes the search
+    // before immediateResleep sends it back to sleep.
+    if (gpsQueryPending) runGpsQuery();
+
     // --- SLEEP & FAILSAFE LOGIC ---
     if (!theftActive) {
         if (immediateResleep) {
@@ -1017,6 +1209,47 @@ void loop() {
         Serial.println("[MPU] 3-second timeout reached. Latch cleared.");
     }
 
+#if !USE_NFC
+    // --- REED SWITCH POLLING (V7.65) ---
+    // Toggle once per contact after a continuous REED_HOLD_MS hold.
+    if (reedClosed()) {
+        if (reedLowSince == 0) reedLowSince = millis();
+        lastActivityTime = millis();
+        if (!reedActed) digitalWrite(LED_PIN, HIGH);   // V7.67: solid while holding
+        if (!reedActed && millis() - reedLowSince >= REED_HOLD_MS) {
+            reedActed = true;
+            if (theftActive || isStolen) {
+                theftActive = false; isArmed = false; isStolen = false;
+                Serial.println("[REED] ALARM DISARMED BY MAGNET");
+                reedConfirm(isArmed, true);    // V7.67: confirm locally first
+                publishStatus("ALARM_CLEARED");
+            } else {
+                isArmed = !isArmed;
+                if (isArmed) armTime = millis();
+                Serial.print("[REED] System State Toggled: ");
+                Serial.println(isArmed ? "ARMED" : "DISARMED");
+                reedConfirm(isArmed, true);    // V7.67: confirm locally first
+                if (isArmed) armTime = millis();   // motion check starts after the flash
+                publishStatus(isArmed ? "ARMED_LOCAL" : "DISARMED_LOCAL");
+            }
+            logEvent("REED_TOGGLE", isArmed ? "armed" : "disarmed");
+            absoluteWakeTime = millis();   // V7.66: magnet toggle restarts the 6-min awake limit
+            sendTelemetry();
+        }
+    } else {
+        // released: must stay open REED_RELEASE_MS before the next contact can
+        // toggle again, so contact bounce / vibration mid-hold can't re-trigger
+        if (reedHighSince == 0) reedHighSince = millis();
+        if (millis() - reedHighSince >= REED_RELEASE_MS) {
+            if (reedLowSince != 0 && !reedActed) digitalWrite(LED_PIN, LOW);  // V7.67: short hold, LED off
+            reedLowSince = 0;
+            reedActed = false;
+        }
+    }
+    if (reedClosed()) reedHighSince = 0;
+#endif
+
+#if USE_NFC
     // --- NFC TAG POLLING (skipped entirely when reader is detached) ---
     if (nfcPresent) {
         static unsigned long lastTagCheck = 0;
@@ -1060,6 +1293,7 @@ void loop() {
             }
         }
     }
+#endif
 
     if (isArmed && !theftActive && (millis() - armTime > 3000)) {
         if (mpu.getMotionInterruptStatus()) {
@@ -1099,6 +1333,122 @@ void loop() {
 }
 
 // -------------------------------------------------------------------------
+// REED SWITCH HELPERS (V7.65)
+// -------------------------------------------------------------------------
+// Switch is wired GPIO33 -> GND with the pull-up on: closed (magnet) = LOW.
+bool reedClosed() {
+    return digitalRead(REED_PIN) == LOW;
+}
+
+// V7.67: magnet toggle confirmation. Fast flash for 3 s (armed) or 8 s
+// (disarmed / alarm cleared), ending with the LED off. pumpMqtt keeps the
+// MQTT keepalive going while awake; pass false right after a wake (modem off).
+void reedConfirm(bool nowArmed, bool pumpMqtt) {
+    unsigned long dur = nowArmed ? REED_CONFIRM_ARM_MS : REED_CONFIRM_DISARM_MS;
+    unsigned long start = millis();
+    bool on = false;
+    while (millis() - start < dur) {
+        on = !on;
+        digitalWrite(LED_PIN, on ? HIGH : LOW);
+        if (pumpMqtt) mqttDelay(REED_FLASH_HALF_MS);
+        else delay(REED_FLASH_HALF_MS);
+    }
+    digitalWrite(LED_PIN, LOW);
+}
+
+// Wait up to windowMs for a continuous REED_HOLD_MS hold. LED stays solid
+// while the magnet is on the switch; flashes fast while waiting if flashLed.
+// contactStart (V7.66): millis() when the current contact began (e.g. the
+// instant of wake) so that time counts toward the hold; 0 = start fresh.
+// Returns true once the hold completes (does not wait for release).
+bool waitReedHold(unsigned long windowMs, bool flashLed, unsigned long contactStart) {
+    unsigned long start = millis();
+    unsigned long lowSince = (contactStart != 0 && reedClosed()) ? contactStart : 0;
+    unsigned long lastFlash = 0;
+    bool ledState = false;
+    while (millis() - start < windowMs || lowSince != 0) {
+        if (reedClosed()) {
+            if (lowSince == 0) lowSince = millis();
+            digitalWrite(LED_PIN, HIGH);
+            if (millis() - lowSince >= REED_HOLD_MS) {
+                digitalWrite(LED_PIN, LOW);
+                return true;
+            }
+        } else {
+            lowSince = 0;
+            if (millis() - start >= windowMs) break;
+            if (flashLed && millis() - lastFlash > 100) {
+                lastFlash = millis();
+                ledState = !ledState;
+                digitalWrite(LED_PIN, ledState);
+            } else if (!flashLed) {
+                digitalWrite(LED_PIN, LOW);
+            }
+        }
+        // V7.66: no mqtt.loop() here - this only runs right after a wake,
+        // while the modem is still off, and polling it would stall the timing.
+        delay(10);
+    }
+    digitalWrite(LED_PIN, LOW);
+    return false;
+}
+
+// -------------------------------------------------------------------------
+// GPS LOCATE WITH RETRY WINDOW (V7.64)
+// -------------------------------------------------------------------------
+// One immediate read; if there's no fix, publish GPS_SEARCHING_* and keep
+// trying every GPS_QUERY_RETRY_MS until GPS_QUERY_TIMEOUT_MS runs out.
+// mqttDelay() keeps the MQTT keepalive flowing during the wait.
+void runGpsQuery() {
+    gpsQueryPending = false;
+    Serial.println("[GPS] Locate request - searching for a fix (up to 90s)...");
+
+    // Make sure the GNSS engine is on (normally already done in initializeLTE).
+    modem.sendAT("+CGNSPWR=1");
+    mqttDelay(200);
+
+    unsigned long searchStart = millis();
+    bool searchingPublished = false;
+    bool gotFix = false;
+    float lat, lon, speed, alt, acc; int vs, us, yr, mo, dy, hr, mi, sc;
+
+    while (true) {
+        if (modem.getGPS(&lat, &lon, &speed, &alt, &vs, &us, &acc, &yr, &mo, &dy, &hr, &mi, &sc)) {
+            gotFix = true;
+            break;
+        }
+        if (millis() - searchStart >= GPS_QUERY_TIMEOUT_MS) break;
+
+        if (!searchingPublished) {
+            publishStatus(isArmed ? "GPS_SEARCHING_ARMED" : "GPS_SEARCHING_DISARMED");
+            searchingPublished = true;
+        }
+        Serial.print(".");
+        mqttDelay(GPS_QUERY_RETRY_MS);
+        lastActivityTime = millis();   // don't let the idle timer fire mid-search
+    }
+    Serial.println();
+
+    unsigned long tookS = (millis() - searchStart) / 1000;
+
+    if (gotFix) {
+        String gpsData = String(speed, 2) + "," + String(lat, 6) + "," + String(lon, 6) + "," + String(alt, 2);
+        if (!mqtt.connected()) connectMQTT();
+        if (mqttConnected) { mqtt.publish(gps_topic.c_str(), gpsData.c_str()); mqttDelay(500); }
+        Serial.print("[GPS] Fix after "); Serial.print(tookS); Serial.print("s: "); Serial.println(gpsData);
+        publishStatus(isArmed ? "GPS_SENT_ARMED" : "GPS_SENT_DISARMED");
+        logEvent("GPS_QUERY", "ok t=" + String(tookS) + "s");
+    } else {
+        Serial.println("[GPS] No fix within 90s.");
+        if (!mqtt.connected()) connectMQTT();
+        publishStatus(isArmed ? "GPS_FAIL_ARMED" : "GPS_FAIL_DISARMED");
+        logEvent("GPS_QUERY", "fail t=" + String(tookS) + "s");
+    }
+
+    lastActivityTime = millis();
+}
+
+// -------------------------------------------------------------------------
 // MQTTCALLBACK
 // -------------------------------------------------------------------------
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
@@ -1130,15 +1480,10 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 
         publishStatus(isArmed ? "GPS_QUERY_ARMED" : "GPS_QUERY_DISARMED");
 
-        float lat, lon, speed, alt, acc; int vs, us, yr, mo, dy, hr, mi, sc;
-        if (modem.getGPS(&lat, &lon, &speed, &alt, &vs, &us, &acc, &yr, &mo, &dy, &hr, &mi, &sc)) {
-             String gpsData = String(speed, 2) + "," + String(lat, 6) + "," + String(lon, 6) + "," + String(alt, 2);
-             if (mqttConnected) { mqtt.publish(gps_topic.c_str(), gpsData.c_str()); mqttDelay(500); }
-
-             publishStatus(isArmed ? "GPS_SENT_ARMED" : "GPS_SENT_DISARMED");
-        } else {
-             publishStatus(isArmed ? "GPS_FAIL_ARMED" : "GPS_FAIL_DISARMED");
-        }
+        // V7.64: don't search inside the MQTT callback - flag it and let
+        // loop() run the retry window (runGpsQuery) with MQTT pumped normally.
+        gpsQueryPending = true;
+        lastActivityTime = millis();
     }
     else if (rawMsg == "DUMPLOG") {
         Serial.println("[MQTT] Executing DUMPLOG");
