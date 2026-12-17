@@ -197,3 +197,24 @@
         ttl: 0
         priority: high
   mode: single
+
+- id: 8b2e4f61c9d34a7e95f0a3c7d1e6b284
+  alias: 'Moto: Local Arm Alert'
+  description: Notify when the tracker is armed with the magnet fob (confirmation without the LED)
+  triggers:
+  - trigger: state
+    entity_id: sensor.moto_raw_status
+    to:
+    - ARMED_LOCAL
+    - WAKE_ARMED
+  conditions: []
+  actions:
+  - action: notify.my_phone
+    data:
+      title: "\U0001F512 Moto armed with magnet"
+      message: Tracker armed locally at {{ now().strftime('%-I:%M %p') }}. Motion detection starts in 2 minutes.
+      data:
+        tag: moto_local_arm
+        ttl: 0
+        priority: high
+  mode: single

@@ -21,7 +21,8 @@ A DIY motorcycle GPS anti-theft tracker and alarm built on an ESP32 with cellula
 
 - **Cellular GPS tracking** over LTE-M, published to MQTT (tested on Google Fi's `h2g2` APN, configurable for any carrier)
 - **Motion-triggered theft alarm** - MPU6050 wakes the device from sleep; if armed, motion immediately triggers a theft alert and starts periodic GPS pings
-- **Magnet key fob arm/disarm** - hold the fob on the hidden reed switch for 2 seconds to toggle armed/disarmed (or clear an alarm), from sleep or awake. A shorter touch does nothing, and a short tap while asleep and disarmed goes straight back to sleep without powering the modem. MQTT ARM/DISARM remains a parallel control path
+- **Magnet key fob arm/disarm** - put the fob on the hidden reed switch, leave it there a few seconds (anywhere from 2 s to a minute - no precise count needed), and take it off: it toggles armed/disarmed (or clears an alarm) once, on removal, from sleep or awake. Contact under 2 s is ignored as a brush (and while asleep and disarmed goes straight back to sleep without powering the modem); a fob left on for 60 s toggles anyway. Home Assistant sends a phone notification on every local arm and disarm, so there's confirmation even without the LED. MQTT ARM/DISARM remains a parallel control path
+- **2-minute arm grace** - after any arm (magnet or MQTT) motion isn't checked for 2 minutes; when the grace ends, any motion the MPU6050 latched while you were arming (fob, hands on the bike) is cleared before detection starts, so arming never sets off its own alarm
 - **On-demand locate** - a `GPS` command keeps searching for a fix for up to 90 seconds (the GPS is powered off during sleep, so a command picked up on a heartbeat rarely has a fix on the first read), reporting `GPS_SEARCHING_*` while it looks and then `GPS_SENT_*` or `GPS_FAIL_*`
 - **Recovery mode** - if a theft alert isn't cleared within 30 minutes, the device drops into a longer-interval GPS "recovery ping" cycle to conserve battery while still reporting location
 - **Aggressive power management** - ESP32 light sleep with a 5-minute idle timeout, hourly heartbeat wake (30-minute in recovery mode), and hard failsafe timeouts so the device never gets stuck awake
@@ -55,10 +56,10 @@ The only feedback available without a phone in hand - one onboard LED, several d
 | 4 quick flashes, then solid on | Boot, or a motion/heartbeat wake-up starting |
 | Brief blink every ~5 seconds | Armed and idle (heartbeat pulse) |
 | Fast continuous blink | Theft alarm triggered |
-| Fast blink for up to 10 seconds after an armed wake | Grace period: hold the magnet fob 2 s to disarm before it decides theft vs. legitimate access |
-| Solid on | Magnet fob held on the reed switch (counting the 2 s hold) |
-| Fast flash for 3 seconds | Magnet toggle confirmed: now **armed** |
-| Fast flash for 8 seconds | Magnet toggle confirmed: now **disarmed** (or alarm cleared) |
+| Fast blink for up to 10 seconds after an armed wake | Grace period: put the magnet fob on (then take it off) to disarm before it decides theft vs. legitimate access |
+| Solid on | Magnet fob is on the reed switch |
+| Fast flash for 3 seconds (after removing the fob) | Magnet toggle confirmed: now **armed** |
+| Fast flash for 8 seconds (after removing the fob) | Magnet toggle confirmed: now **disarmed** (or alarm cleared) |
 | Two quick flashes | MQTT command confirmed: now armed |
 | One long flash (~800ms) | MQTT command confirmed: now disarmed |
 
@@ -120,7 +121,7 @@ Printable parts for the switch housing and a magnet key fob are in [`hardware/`]
 ## Repo Structure
 
 ```
-moto_trak_gemini_v7_67.ino    Firmware
+moto_trak_gemini_v7_68.ino    Firmware
 partitions.csv                 Custom 16MB partition table (3MB app / 9MB LittleFS)
 secrets.example.h              Credential template - copy to secrets.h
 home-assistant/                HA integration: MQTT entities, automations, script, dashboard, log viewer
