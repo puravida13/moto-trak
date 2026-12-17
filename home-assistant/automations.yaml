@@ -172,3 +172,28 @@
   actions:
   - action: shell_command.clear_motolog_file
   mode: single
+
+- id: 3f1d9b2e7a6c4e58b0d4c2a91e7f5d36
+  alias: 'Moto: Local Disarm Alert'
+  description: Notify when the tracker is disarmed (or an alarm cleared) with the magnet fob
+  triggers:
+  - trigger: state
+    entity_id: sensor.moto_raw_status
+    to:
+    - DISARMED_LOCAL
+    - WAKE_DISARMED
+    - ALARM_CLEARED
+    - WAKE_ALARM_CLEARED
+  conditions: []
+  actions:
+  - action: notify.my_phone
+    data:
+      title: "\U0001F513 Moto disarmed with magnet"
+      message: >-
+        {% if 'ALARM' in trigger.to_state.state %}Alarm cleared{% else %}Tracker disarmed{% endif %}
+        locally at {{ now().strftime('%-I:%M %p') }}. If this wasn't you, check the bike.
+      data:
+        tag: moto_local_disarm
+        ttl: 0
+        priority: high
+  mode: single
