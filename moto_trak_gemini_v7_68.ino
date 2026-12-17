@@ -1,8 +1,26 @@
 // =========================================================================
-//  MOTO TRACKER V7.67 - MAGNET LED CONFIRMATION
+//  MOTO TRACKER V7.68 - TOGGLE ON REMOVAL + 2-MIN ARM GRACE
 // =========================================================================
 // HARDWARE: LilyGo T-SIM7000G (ESP32)
 // CARRIER: Google Fi (APN: h2g2)
+//
+// CHANGES FROM V7.67:
+//   - Magnet now toggles when the fob is REMOVED, not after a timed count.
+//     Put the fob on, leave it as long as you like, take it off: it
+//     switches once. Contact shorter than REED_HOLD_MS (2 s) is ignored as a
+//     brush. If the fob is left on for REED_MAX_HOLD_MS (60 s) it switches
+//     anyway, and taking it off afterwards does nothing more.
+//     Same rule from sleep (disarmed wake to arm; armed wake: contact must
+//     START within the 10 s grace window, then remove the fob).
+//   - 2-minute arm grace (ARM_GRACE_MS). After any arm (magnet or MQTT),
+//     motion isn't checked for 2 minutes; when it ends, anything the MPU6050
+//     latched during arming (holding the fob, touching the bike) is cleared
+//     before motion detection starts. Fixes local arm going straight to
+//     THEFT_DETECTED - the MPU latches motion, and V7.67 read that latch
+//     3 s after arming.
+//   - The magnet toggle itself moved into reedToggleLocal() (same code).
+//   - LED patterns unchanged (solid while the fob is on, then 3 s fast
+//     flash armed / 8 s fast flash disarmed - now shown after removal).
 //
 // CHANGES FROM V7.66:
 //   - Simpler LED feedback for every magnet (reed) toggle, asleep or awake:
@@ -188,9 +206,11 @@ RTC_DATA_ATTR bool isStolen = false; // RECOVERY MODE FLAG
 bool nfcPresent = false;        // set true only if PN532 responds at boot
 
 // --- REED SWITCH (V7.65) ---
-const unsigned long REED_HOLD_MS      = 2000;   // continuous hold needed to toggle
-const unsigned long REED_GRACE_MS     = 10000;  // armed-wake window to complete the hold
-const unsigned long REED_DISARMED_WIN = 4000;   // disarmed-wake window to complete the hold
+const unsigned long REED_HOLD_MS      = 2000;   // V7.68: minimum contact before REMOVAL toggles
+const unsigned long REED_MAX_HOLD_MS  = 60000;  // V7.68: fob left on this long toggles anyway
+const unsigned long REED_GRACE_MS     = 10000;  // armed-wake window for contact to START
+const unsigned long REED_DISARMED_WIN = 4000;   // disarmed-wake window for contact to start
+const unsigned long ARM_GRACE_MS      = 120000; // V7.68: no motion check for 2 min after arming
 unsigned long reedLowSince = 0;     // loop(): when the current contact started (0 = open)
 bool reedActed = false;             // loop(): already toggled on this contact; wait for release
 unsigned long reedHighSince = 0;    // loop(): when the switch last opened (0 = closed)
@@ -243,6 +263,7 @@ void runGpsQuery();
 bool reedClosed();
 bool waitReedHold(unsigned long windowMs, bool flashLed, unsigned long contactStart = 0);
 void reedConfirm(bool nowArmed, bool pumpMqtt);
+void reedToggleLocal();
 
 // -------------------------------------------------------------------------
 // HELPERS
@@ -519,7 +540,7 @@ void connectMQTT() {
     mqttConnected = false;
     Serial.println("DISCONNECTED. Attempting to connect...");
 
-    String clientId = "MotoTrak_V7_67";
+    String clientId = "MotoTrak_V7_68";
 
     if (mqtt.connect(clientId.c_str(), mqtt_user, mqtt_pass)) {
         Serial.println("[MQTT] Connected Success!");
@@ -1043,7 +1064,7 @@ void setup() {
     Serial.begin(115200);
     delay(1000);
     Serial.println("\n\n====================================");
-    Serial.println("   MOTO TRACKER V7.67 - REED LED     ");
+    Serial.println("   MOTO TRACKER V7.68 - REED RELEASE ");
     Serial.println("====================================");
 
     // GPIO35 battery ADC: pin sees ~0-2.1V through the 2:1 divider at 4.2V cell.
@@ -1210,43 +1231,33 @@ void loop() {
     }
 
 #if !USE_NFC
-    // --- REED SWITCH POLLING (V7.65) ---
-    // Toggle once per contact after a continuous REED_HOLD_MS hold.
+    // --- REED SWITCH POLLING (V7.65; toggle on removal V7.68) ---
+    // Toggle once per contact when the fob is REMOVED after at least
+    // REED_HOLD_MS, or after REED_MAX_HOLD_MS if it's left on.
     if (reedClosed()) {
         if (reedLowSince == 0) reedLowSince = millis();
+        reedHighSince = 0;
         lastActivityTime = millis();
         if (!reedActed) digitalWrite(LED_PIN, HIGH);   // V7.67: solid while holding
-        if (!reedActed && millis() - reedLowSince >= REED_HOLD_MS) {
-            reedActed = true;
-            if (theftActive || isStolen) {
-                theftActive = false; isArmed = false; isStolen = false;
-                Serial.println("[REED] ALARM DISARMED BY MAGNET");
-                reedConfirm(isArmed, true);    // V7.67: confirm locally first
-                publishStatus("ALARM_CLEARED");
-            } else {
-                isArmed = !isArmed;
-                if (isArmed) armTime = millis();
-                Serial.print("[REED] System State Toggled: ");
-                Serial.println(isArmed ? "ARMED" : "DISARMED");
-                reedConfirm(isArmed, true);    // V7.67: confirm locally first
-                if (isArmed) armTime = millis();   // motion check starts after the flash
-                publishStatus(isArmed ? "ARMED_LOCAL" : "DISARMED_LOCAL");
-            }
-            logEvent("REED_TOGGLE", isArmed ? "armed" : "disarmed");
-            absoluteWakeTime = millis();   // V7.66: magnet toggle restarts the 6-min awake limit
-            sendTelemetry();
+        if (!reedActed && millis() - reedLowSince >= REED_MAX_HOLD_MS) {
+            reedActed = true;                          // left on: act now, not on removal
+            reedToggleLocal();
         }
     } else {
-        // released: must stay open REED_RELEASE_MS before the next contact can
-        // toggle again, so contact bounce / vibration mid-hold can't re-trigger
+        // removal: must stay open REED_RELEASE_MS (contact bounce / vibration)
         if (reedHighSince == 0) reedHighSince = millis();
         if (millis() - reedHighSince >= REED_RELEASE_MS) {
-            if (reedLowSince != 0 && !reedActed) digitalWrite(LED_PIN, LOW);  // V7.67: short hold, LED off
+            if (reedLowSince != 0 && !reedActed) {
+                if (reedHighSince - reedLowSince >= REED_HOLD_MS) {
+                    reedToggleLocal();                  // V7.68: valid tap - toggle on removal
+                } else {
+                    digitalWrite(LED_PIN, LOW);         // brush - ignore
+                }
+            }
             reedLowSince = 0;
             reedActed = false;
         }
     }
-    if (reedClosed()) reedHighSince = 0;
 #endif
 
 #if USE_NFC
@@ -1295,7 +1306,19 @@ void loop() {
     }
 #endif
 
-    if (isArmed && !theftActive && (millis() - armTime > 3000)) {
+    // V7.68: 2-minute arm grace. When it ends, discard whatever the MPU6050
+    // latched during arming (fob, hands on the bike), then start watching.
+    static unsigned long graceArmTime = 0;
+    static bool graceCleared = false;
+    if (armTime != graceArmTime) { graceArmTime = armTime; graceCleared = false; }
+    if (isArmed && !theftActive && !graceCleared && (millis() - armTime >= ARM_GRACE_MS)) {
+        mpu.getMotionInterruptStatus();
+        graceCleared = true;
+        Serial.println("[ARM] 2-minute grace over - latched motion cleared, motion detection active.");
+        logEvent("ARM_GRACE_END", "motion detection active");
+    }
+
+    if (isArmed && !theftActive && graceCleared) {
         if (mpu.getMotionInterruptStatus()) {
             lastActivityTime = millis();
             theftActive = true;
@@ -1356,33 +1379,74 @@ void reedConfirm(bool nowArmed, bool pumpMqtt) {
     digitalWrite(LED_PIN, LOW);
 }
 
-// Wait up to windowMs for a continuous REED_HOLD_MS hold. LED stays solid
-// while the magnet is on the switch; flashes fast while waiting if flashLed.
-// contactStart (V7.66): millis() when the current contact began (e.g. the
-// instant of wake) so that time counts toward the hold; 0 = start fresh.
-// Returns true once the hold completes (does not wait for release).
+// V7.68: one local (magnet) toggle. Body moved unchanged from the loop()
+// polling block so both the removal path and the left-on path can call it.
+void reedToggleLocal() {
+    if (theftActive || isStolen) {
+        theftActive = false; isArmed = false; isStolen = false;
+        Serial.println("[REED] ALARM DISARMED BY MAGNET");
+        reedConfirm(isArmed, true);    // V7.67: confirm locally first
+        publishStatus("ALARM_CLEARED");
+    } else {
+        isArmed = !isArmed;
+        if (isArmed) armTime = millis();
+        Serial.print("[REED] System State Toggled: ");
+        Serial.println(isArmed ? "ARMED" : "DISARMED");
+        reedConfirm(isArmed, true);    // V7.67: confirm locally first
+        if (isArmed) armTime = millis();   // motion check starts after the flash
+        publishStatus(isArmed ? "ARMED_LOCAL" : "DISARMED_LOCAL");
+    }
+    logEvent("REED_TOGGLE", isArmed ? "armed" : "disarmed");
+    absoluteWakeTime = millis();   // V7.66: magnet toggle restarts the 6-min awake limit
+    sendTelemetry();
+}
+
+// V7.68: wait for a valid magnet "tap" = contact of at least REED_HOLD_MS
+// followed by REMOVAL (or REED_MAX_HOLD_MS of continuous contact).
+// windowMs only limits how long to wait for contact to START; once the fob
+// is on, it waits for removal. A brush shorter than REED_HOLD_MS is ignored
+// and it keeps waiting while the window is open. LED solid while the fob is
+// on; flashes fast while waiting if flashLed. contactStart: millis() when the
+// current contact began (e.g. the instant of wake), 0 = none.
+// Returns true on a valid tap, false if the window closes without one.
 bool waitReedHold(unsigned long windowMs, bool flashLed, unsigned long contactStart) {
     unsigned long start = millis();
     unsigned long lowSince = (contactStart != 0 && reedClosed()) ? contactStart : 0;
+    unsigned long highSince = 0;
     unsigned long lastFlash = 0;
     bool ledState = false;
-    while (millis() - start < windowMs || lowSince != 0) {
+    while (true) {
         if (reedClosed()) {
             if (lowSince == 0) lowSince = millis();
+            highSince = 0;
             digitalWrite(LED_PIN, HIGH);
-            if (millis() - lowSince >= REED_HOLD_MS) {
+            if (millis() - lowSince >= REED_MAX_HOLD_MS) {   // fob left on - act anyway
                 digitalWrite(LED_PIN, LOW);
                 return true;
             }
         } else {
-            lowSince = 0;
-            if (millis() - start >= windowMs) break;
-            if (flashLed && millis() - lastFlash > 100) {
-                lastFlash = millis();
-                ledState = !ledState;
-                digitalWrite(LED_PIN, ledState);
-            } else if (!flashLed) {
-                digitalWrite(LED_PIN, LOW);
+            if (lowSince != 0) {
+                if (highSince == 0) highSince = millis();
+                if (millis() - highSince >= REED_RELEASE_MS) {   // a real removal
+                    unsigned long held = highSince - lowSince;
+                    lowSince = 0;
+                    highSince = 0;
+                    if (held >= REED_HOLD_MS) {
+                        digitalWrite(LED_PIN, LOW);
+                        return true;
+                    }
+                    // shorter than REED_HOLD_MS: a brush - keep waiting
+                }
+            }
+            if (lowSince == 0) {
+                if (millis() - start >= windowMs) break;
+                if (flashLed && millis() - lastFlash > 100) {
+                    lastFlash = millis();
+                    ledState = !ledState;
+                    digitalWrite(LED_PIN, ledState);
+                } else if (!flashLed) {
+                    digitalWrite(LED_PIN, LOW);
+                }
             }
         }
         // V7.66: no mqtt.loop() here - this only runs right after a wake,
